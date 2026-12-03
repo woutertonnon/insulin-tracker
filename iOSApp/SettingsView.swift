@@ -1,7 +1,7 @@
 import SwiftUI
 import SwiftData
 
-/// Settings, which for now means the basal reminder.
+/// Settings: the basal reminder, and the data export.
 ///
 /// The phone and not the watch, deliberately. The watch app is one crown dial
 /// with no navigation in it, and a settings screen behind that dial would mean
@@ -11,6 +11,13 @@ import SwiftData
 struct SettingsView: View {
     @Query(sort: \LogEntry.timestamp, order: .reverse)
     private var entries: [LogEntry]
+
+    @ObservedObject var health: HealthStore
+
+    @State private var isExporting = false
+    @State private var exportURL: URL?
+    @State private var exportCounts: [DataExport.Series: Int] = [:]
+    @State private var exportFailed = false
 
     @AppStorage(BasalSchedule.Defaults.enabledKey)
     private var isEnabled = false
@@ -85,6 +92,8 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            exportSection
         }
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
@@ -96,6 +105,72 @@ struct SettingsView: View {
             push?.cancel()
             flushPush()
         }
+    }
+
+    // MARK: - Export
+
+    private var exportSection: some View {
+        Section {
+            Button {
+                Task { await runExport() }
+            } label: {
+                Label("Export all data", systemImage: "tablecells")
+            }
+            .disabled(isExporting)
+
+            if isExporting {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Reading the log and Health…")
+                        .foregroundStyle(.secondary)
+                }
+            } else if let exportURL {
+                ShareLink(item: exportURL) {
+                    Label("Share \(exportURL.lastPathComponent)", systemImage: "square.and.arrow.up")
+                }
+                ForEach(DataExport.Series.allCases, id: \.self) { series in
+                    LabeledContent(series.title, value: exportCounts[series, default: 0].formatted())
+                }
+            } else if exportFailed {
+                Text("The file could not be written.")
+                    .foregroundStyle(.red)
+            }
+        } header: {
+            Text("Data")
+        } footer: {
+            Text("""
+            One CSV of everything, oldest first: finger-pricks and doses from \
+            the log, and every CGM reading, weight, workout and quarter-hour \
+            of active energy Health lets this app read. Glucose in mmol/L and \
+            weight in kg, whatever Health is set to; times with their UTC \
+            offset. Coordinates are left out.
+            """)
+        }
+    }
+
+    @MainActor
+    private func runExport() async {
+        isExporting = true
+        exportURL = nil
+        exportFailed = false
+
+        // `entries` is newest first, so its last is the oldest.
+        let logged = DataExport.rows(from: entries)
+        let rows = logged + (await health.exportRows(logStart: entries.last?.timestamp))
+        let counts = DataExport.counts(rows)
+        let timeZone = TimeZone.current
+        let now = Date.now
+
+        // Years of CGM run to hundreds of thousands of lines: built off the
+        // main thread.
+        let url = await Task.detached(priority: .userInitiated) {
+            try? DataExport.write(DataExport.csv(rows, timeZone: timeZone), now: now, timeZone: timeZone)
+        }.value
+
+        exportURL = url
+        exportCounts = counts
+        exportFailed = url == nil
+        isExporting = false
     }
 
     // MARK: - Pushing to the watch

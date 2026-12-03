@@ -827,6 +827,30 @@ App Store validation keys off the entitlement, not off which APIs are called, an
 rejects the upload with `Missing purpose string in Info.plist` if the write one is
 absent. That failure appears only at upload, after archiving and signing succeed.
 
+## Exporting the data
+
+**Settings → Data → Export all data** writes one CSV and offers it to the share
+sheet (Files, AirDrop, Mail). It holds the whole log — finger-pricks, bolus and
+basal doses — and, from the first sample on, everything Health lets the app
+read: every CGM reading, weight and workout, and active energy summed into
+quarter hours.
+
+Long format, one row per sample, oldest first:
+
+| column | |
+|---|---|
+| `series` | `cgm`, `fingerprick`, `bolus`, `basal`, `weight`, `active_energy`, `workout` |
+| `start`, `end` | ISO 8601 with the UTC offset at that moment; `end` only for workouts and energy buckets |
+| `value`, `unit` | mmol/L, U, kg or kcal — fixed, whatever Health is set to |
+| `source` | the app that wrote the sample to Health (e.g. the Dexcom app), or `log` |
+| `detail` | a workout's kind, or `user entered` for a value typed into Health by hand |
+| `temperature_c`, `outdoors`, `moving` | finger-pricks only, as stored |
+| `id` | the sample's or entry's UUID |
+
+Coordinates are left out; the temperature they were used to look up is there
+instead. The export is built on the phone only when asked for, and goes nowhere
+the share sheet does not send it.
+
 ## Notes & limitations
 
 - **Auto-close:** watchOS apps can't quit themselves programmatically (App Store

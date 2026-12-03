@@ -237,7 +237,7 @@ struct HistoryView: View {
                 case .report:
                     ReportView(entries: entries, health: health)
                 case .settings:
-                    SettingsView()
+                    SettingsView(health: health)
                 }
             }
             .sheet(item: $editingEntry) { entry in
