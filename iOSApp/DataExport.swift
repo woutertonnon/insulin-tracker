@@ -6,9 +6,10 @@ import Foundation
 /// it belongs to — rather than a file per series, because one file is one
 /// attachment, one AirDrop and one `read_csv`, and the series are unevenly
 /// spaced anyway: CGM every five minutes, doses when they happen, weight when
-/// remembered.
+/// remembered. Energy, steps and heart rate come summarised into
+/// five-minute buckets, the CGM's own spacing.
 ///
-/// Fixed units whatever Health is set to — mmol/L, kg, kcal, U — so files
+/// Fixed units whatever Health is set to — mmol/L, kg, kcal, U, steps, bpm — so files
 /// exported either side of a change of unit line up. Times are ISO 8601 with
 /// the UTC offset this phone's time zone had at that moment, which keeps both
 /// the instant and the local clock time. Coordinates are left out: the
@@ -21,6 +22,9 @@ enum DataExport {
         case basal
         case weight
         case activeEnergy = "active_energy"
+        case steps
+        case heartRate = "heart_rate"
+        case heartRateMax = "heart_rate_max"
         case workout
 
         var title: String {
@@ -30,7 +34,10 @@ enum DataExport {
             case .bolus: return "Bolus doses"
             case .basal: return "Basal doses"
             case .weight: return "Weights"
-            case .activeEnergy: return "Active energy, 15 min"
+            case .activeEnergy: return "Active energy, 5 min"
+            case .steps: return "Steps, 5 min"
+            case .heartRate: return "Heart rate mean, 5 min"
+            case .heartRateMax: return "Heart rate peak, 5 min"
             case .workout: return "Workouts"
             }
         }
@@ -40,7 +47,7 @@ enum DataExport {
     struct Row: Sendable {
         var series: Series
         var start: Date
-        /// For a workout or an active-energy bucket; nil for an instant.
+        /// For a workout or a five-minute bucket; nil for an instant.
         var end: Date? = nil
         var value: Double? = nil
         var unit: String = ""

@@ -776,7 +776,7 @@ multi-series chart carries a legend.
 
 ## Apple Health
 
-The iPhone app reads four things from Health, and writes nothing back:
+The iPhone app reads six things from Health, and writes nothing back:
 
 - **Workouts** — shown in the history list, and drawn as shaded bands behind the
   insulin activity chart so you can see where exercise overlapped insulin that
@@ -788,8 +788,11 @@ The iPhone app reads four things from Health, and writes nothing back:
   small, frequent increments, so three months of them is tens of thousands of
   rows to produce ninety numbers.
 - **Body mass** — charted in **Trends**, in whatever unit Health is set to.
+- **Heart rate** and **steps** — only for the data export (see below): heart
+  rate tells a hard effort from an easy one, which energy alone cannot, and
+  steps catch movement that was never recorded as a workout.
 
-Neither is copied into SwiftData. Health stays the source of truth, which avoids
+None of it is copied into SwiftData. Health stays the source of truth, which avoids
 reconciling against samples the Fitness or Dexcom apps may revise later.
 
 > **Exercise does not change the IOB or activity figures.** It genuinely changes
@@ -832,16 +835,16 @@ absent. That failure appears only at upload, after archiving and signing succeed
 **Settings → Data → Export all data** writes one CSV and offers it to the share
 sheet (Files, AirDrop, Mail). It holds the whole log — finger-pricks, bolus and
 basal doses — and, from the first sample on, everything Health lets the app
-read: every CGM reading, weight and workout, and active energy summed into
-quarter hours.
+read: every CGM reading, weight and workout, and active energy, steps and heart
+rate summarised into five-minute buckets — the CGM's own spacing.
 
 Long format, one row per sample, oldest first:
 
 | column | |
 |---|---|
-| `series` | `cgm`, `fingerprick`, `bolus`, `basal`, `weight`, `active_energy`, `workout` |
-| `start`, `end` | ISO 8601 with the UTC offset at that moment; `end` only for workouts and energy buckets |
-| `value`, `unit` | mmol/L, U, kg or kcal — fixed, whatever Health is set to |
+| `series` | `cgm`, `fingerprick`, `bolus`, `basal`, `weight`, `active_energy`, `steps`, `heart_rate` (bucket mean), `heart_rate_max` (bucket peak), `workout` |
+| `start`, `end` | ISO 8601 with the UTC offset at that moment; `end` only for workouts and buckets |
+| `value`, `unit` | mmol/L, U, kg, kcal, steps or bpm — fixed, whatever Health is set to |
 | `source` | the app that wrote the sample to Health (e.g. the Dexcom app), or `log` |
 | `detail` | a workout's kind, or `user entered` for a value typed into Health by hand |
 | `temperature_c`, `outdoors`, `moving` | finger-pricks only, as stored |

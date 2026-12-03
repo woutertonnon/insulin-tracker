@@ -140,8 +140,9 @@ struct SettingsView: View {
         } footer: {
             Text("""
             One CSV of everything, oldest first: finger-pricks and doses from \
-            the log, and every CGM reading, weight, workout and quarter-hour \
-            of active energy Health lets this app read. Glucose in mmol/L and \
+            the log, and every CGM reading, weight and workout Health lets this \
+            app read, with active energy, steps and heart rate in five-minute \
+            buckets. Glucose in mmol/L and \
             weight in kg, whatever Health is set to; times with their UTC \
             offset. Coordinates are left out.
             """)

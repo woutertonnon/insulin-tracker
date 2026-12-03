@@ -78,6 +78,10 @@ final class HealthStore: ObservableObject {
     private var glucoseType: HKQuantityType { HKQuantityType(.bloodGlucose) }
     private var energyType: HKQuantityType { HKQuantityType(.activeEnergyBurned) }
     private var weightType: HKQuantityType { HKQuantityType(.bodyMass) }
+    /// Read only for the data export: intensity, which energy alone cannot
+    /// tell apart, and the movement that never became a recorded workout.
+    private var heartRateType: HKQuantityType { HKQuantityType(.heartRate) }
+    private var stepType: HKQuantityType { HKQuantityType(.stepCount) }
 
     /// Ask once for read access to workouts and glucose.
     ///
@@ -90,7 +94,9 @@ final class HealthStore: ObservableObject {
         let read: Set<HKObjectType> = [HKObjectType.workoutType(),
                                        glucoseType,
                                        energyType,
-                                       weightType]
+                                       weightType,
+                                       heartRateType,
+                                       stepType]
         do {
             try await store.requestAuthorization(toShare: [], read: read)
             didRequestAccess = true
@@ -267,9 +273,10 @@ final class HealthStore: ObservableObject {
     /// would read as having no older data. A series whose query fails comes
     /// back empty, which the count beside the share button makes plain.
     ///
-    /// - Parameter logStart: the oldest logged entry. Active energy is summed
-    ///   into buckets rather than listed, so it needs a start; it begins at
-    ///   whichever of this and the first CGM reading is earlier.
+    /// - Parameter logStart: the oldest logged entry. Active energy, steps and
+    ///   heart rate are summarised into buckets rather than listed, so they
+    ///   need a start; they begin at whichever of this and the first CGM
+    ///   reading is earlier.
     func exportRows(logStart: Date?) async -> [DataExport.Row] {
         guard Self.isAvailable else { return [] }
         // Fixed units, whatever Health is set to. Glucose needs its molar mass
@@ -279,9 +286,38 @@ final class HealthStore: ObservableObject {
         let cgm = await exportSamples(of: glucoseType, in: mmolPerLitre, label: "mmol/L", series: .cgm) ?? []
         let weights = await exportSamples(of: weightType, in: .gramUnit(with: .kilo), label: "kg", series: .weight) ?? []
 
-        var energy: [DataExport.Row] = []
+        var buckets: [DataExport.Row] = []
         if let first = [cgm.first?.start, logStart].compactMap({ $0 }).min() {
-            energy = await exportEnergy(since: first) ?? []
+            buckets += await exportBuckets(of: energyType, since: first, options: .cumulativeSum) { s in
+                s.sumQuantity().map {
+                    [DataExport.Row(series: .activeEnergy, start: s.startDate, end: s.endDate,
+                                    value: $0.doubleValue(for: .kilocalorie()), unit: "kcal",
+                                    source: "Health")]
+                } ?? []
+            } ?? []
+            buckets += await exportBuckets(of: stepType, since: first, options: .cumulativeSum) { s in
+                s.sumQuantity().map {
+                    [DataExport.Row(series: .steps, start: s.startDate, end: s.endDate,
+                                    value: $0.doubleValue(for: .count()), unit: "steps",
+                                    source: "Health")]
+                } ?? []
+            } ?? []
+            let bpm = HKUnit.count().unitDivided(by: .minute())
+            buckets += await exportBuckets(of: heartRateType, since: first,
+                                           options: [.discreteAverage, .discreteMax]) { s in
+                var rows: [DataExport.Row] = []
+                if let mean = s.averageQuantity() {
+                    rows.append(DataExport.Row(series: .heartRate, start: s.startDate, end: s.endDate,
+                                               value: mean.doubleValue(for: bpm), unit: "bpm",
+                                               source: "Health"))
+                }
+                if let peak = s.maximumQuantity() {
+                    rows.append(DataExport.Row(series: .heartRateMax, start: s.startDate, end: s.endDate,
+                                               value: peak.doubleValue(for: bpm), unit: "bpm",
+                                               source: "Health"))
+                }
+                return rows
+            } ?? []
         }
 
         let workouts = (await fetchWorkouts(since: .distantPast, limit: nil) ?? []).map {
@@ -289,7 +325,7 @@ final class HealthStore: ObservableObject {
                            unit: "kcal", source: "Health", detail: $0.name,
                            outdoors: $0.outdoors, id: $0.id.uuidString)
         }
-        return cgm + weights + energy + workouts
+        return cgm + weights + buckets + workouts
     }
 
     private func exportSamples(of type: HKQuantityType, in unit: HKUnit, label: String,
@@ -314,29 +350,28 @@ final class HealthStore: ObservableObject {
         }
     }
 
-    /// Active energy in quarter hours: fine enough to place a walk against a
-    /// glucose curve, and summed by Health, which also settles the overlap
-    /// between what the watch and the phone each counted.
-    private func exportEnergy(since: Date) async -> [DataExport.Row]? {
+    /// A series summarised by Health into five-minute buckets, the CGM's own
+    /// spacing, so each reading has one bucket to line up with.
+    ///
+    /// Buckets rather than raw samples: the watch writes energy and steps in
+    /// small, frequent increments, and heart rate every few seconds during a
+    /// workout, so the raw samples run to millions. Health's statistics also
+    /// settle the overlap between what the watch and the phone each counted.
+    private func exportBuckets(of type: HKQuantityType, since: Date, options: HKStatisticsOptions,
+                               rows: (HKStatistics) -> [DataExport.Row]) async -> [DataExport.Row]? {
         let anchor = Calendar.current.startOfDay(for: since)
         let predicate = HKSamplePredicate.quantitySample(
-            type: energyType,
+            type: type,
             predicate: HKQuery.predicateForSamples(withStart: anchor, end: nil, options: .strictStartDate)
         )
         let descriptor = HKStatisticsCollectionQueryDescriptor(
             predicate: predicate,
-            options: .cumulativeSum,
+            options: options,
             anchorDate: anchor,
-            intervalComponents: DateComponents(minute: 15)
+            intervalComponents: DateComponents(minute: 5)
         )
         guard let collection = try? await descriptor.result(for: store) else { return nil }
-        return collection.statistics().compactMap { statistic in
-            guard let sum = statistic.sumQuantity() else { return nil }
-            return DataExport.Row(series: .activeEnergy, start: statistic.startDate,
-                                  end: statistic.endDate,
-                                  value: sum.doubleValue(for: .kilocalorie()), unit: "kcal",
-                                  source: "Health")
-        }
+        return collection.statistics().flatMap(rows)
     }
 
     /// Three kilograms expressed in whatever unit Health is set to — the pad

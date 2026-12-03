@@ -25,7 +25,7 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Records where a blood sugar reading was taken, so the outside temperature at that moment can be looked up for it afterwards. The lookup sends that coordinate, height and time to Open-Meteo, a free weather service; nothing else leaves your devices.</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Reads your workouts, glucose, active energy and weight so they can be charted alongside your insulin doses. Nothing is written back to Health, and nothing leaves your devices.</string>
+	<string>Reads your workouts, glucose, active energy and weight so they can be charted alongside your insulin doses, and heart rate and steps for the data export. Nothing is written back to Health, and nothing leaves your devices unless you export it.</string>
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>This app does not write anything to Health. Apple requires this description whenever an app carries the HealthKit entitlement, even for read-only access.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
