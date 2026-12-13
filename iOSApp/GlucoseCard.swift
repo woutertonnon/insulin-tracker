@@ -19,8 +19,10 @@ struct GlucoseCard: View {
     /// Same window the insulin chart covers, so the two line up visually.
     private var start: Date { now.addingTimeInterval(-2 * InsulinMath.duration) }
 
+    /// From the recent hours only — a hundred or so samples, and the first
+    /// thing Health hands back on a cold start — not the three-month window.
     private var samples: [HealthStore.GlucoseSample] {
-        health.glucose.filter { $0.date >= start }
+        health.recentGlucose.filter { $0.date >= start }
     }
 
     private var shownReadings: [LogEntry] {
@@ -35,6 +37,9 @@ struct GlucoseCard: View {
     }
 
     var body: some View {
+        // Filtered once per pass; each is read several times below.
+        let samples = self.samples
+        let shownReadings = self.shownReadings
         VStack(alignment: .leading, spacing: 10) {
             header
 

@@ -126,7 +126,7 @@ enum ReportPDF {
 
     /// Draw every page. On the main actor because `ImageRenderer` is.
     @MainActor
-    static func render(_ document: Report.Document, kind: Kind, includeLog: Bool) -> Data? {
+    static func render(_ document: Report.Document, kind: Kind, includeLog: Bool) async -> Data? {
         let size = pageSize
         let pages = paginate(document, kind: kind, includeLog: includeLog, pageSize: size)
 
@@ -142,6 +142,20 @@ enum ReportPDF {
         }
 
         for (index, page) in pages.enumerated() {
+            // Each page is drawn on the main thread, which `ImageRenderer`
+            // requires, and a long report is dozens of them. Stepping off
+            // between pages gives the run loop a turn — touches, the back
+            // button, a change of period — where one unbroken loop held the
+            // screen until the last page. A sleep rather than `Task.yield()`:
+            // a yield goes straight back onto the main queue, which is
+            // drained without returning to the run loop.
+            if index > 0 {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            // Cancelled when the choices change or the screen is left; the
+            // pages still to come would be thrown away.
+            if Task.isCancelled { return nil }
+
             let view = ReportPageView(page: page,
                                       title: kind.documentTitle,
                                       document: document,

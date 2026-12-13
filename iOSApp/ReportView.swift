@@ -172,7 +172,7 @@ struct ReportView: View {
             }.value
             if Task.isCancelled { return }
 
-            let data = ReportPDF.render(document, kind: kind, includeLog: includeLog)
+            let data = await ReportPDF.render(document, kind: kind, includeLog: includeLog)
             if Task.isCancelled { return }
 
             pdf = data

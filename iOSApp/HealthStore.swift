@@ -15,7 +15,7 @@ import HealthKit
 @MainActor
 final class HealthStore: ObservableObject {
 
-    struct Workout: Identifiable, Hashable {
+    struct Workout: Identifiable, Hashable, Sendable {
         let id: UUID
         let start: Date
         let end: Date
@@ -36,20 +36,20 @@ final class HealthStore: ObservableObject {
         }
     }
 
-    struct GlucoseSample: Identifiable, Hashable {
+    struct GlucoseSample: Identifiable, Hashable, Sendable {
         let id: UUID
         let date: Date
         /// In whatever unit Health is set to — see `glucoseUnitLabel`.
         let value: Double
     }
 
-    struct DailyEnergy: Identifiable, Hashable {
+    struct DailyEnergy: Identifiable, Hashable, Sendable {
         let day: Date
         let kilocalories: Double
         var id: Date { day }
     }
 
-    struct WeightSample: Identifiable, Hashable {
+    struct WeightSample: Identifiable, Hashable, Sendable {
         let id: UUID
         let date: Date
         /// In whatever unit Health is set to — see `weightUnitLabel`.
@@ -57,7 +57,16 @@ final class HealthStore: ObservableObject {
     }
 
     @Published private(set) var workouts: [Workout] = []
+    /// The whole query window — three months — oldest first. Empty until the
+    /// long query lands; `recentGlucose` is what fills the screen meanwhile.
     @Published private(set) var glucose: [GlucoseSample] = []
+    /// The last `recentWindow` of glucose, oldest first.
+    ///
+    /// Its own array because it is its own query on a cold start: a few hours
+    /// of CGM is about a hundred samples and comes back at once, where the
+    /// three months behind it are tens of thousands and take seconds. The
+    /// glucose card needs only this, so it need not wait for the rest.
+    @Published private(set) var recentGlucose: [GlucoseSample] = []
     /// Active energy per calendar day, summed by Health rather than by us.
     @Published private(set) var dailyEnergy: [DailyEnergy] = []
     @Published private(set) var weights: [WeightSample] = []
@@ -136,6 +145,14 @@ final class HealthStore: ObservableObject {
     private static let minimumRefreshInterval: TimeInterval = 5 * 60
     private var lastRefresh: Date?
 
+    /// How much glucose `recentGlucose` holds: what the glucose card plots.
+    static let recentWindow: TimeInterval = 2 * InsulinMath.duration
+
+    /// Counts the refreshes that brought the full window back. What is derived
+    /// from the four series — the averages, the daily rows — is recomputed
+    /// when this moves, rather than on every redraw of a view that reads them.
+    private(set) var revision = 0
+
     /// Pull all four series over one window. Failures leave the previous values
     /// in place rather than blanking the UI.
     ///
@@ -155,15 +172,31 @@ final class HealthStore: ObservableObject {
             return
         }
         lastRefresh = .now
+        let recentStart = Date.now.addingTimeInterval(-Self.recentWindow)
         async let w = fetchWorkouts(since: since)
-        async let g = fetchGlucose(since: since)
+        async let g = Self.fetchGlucose(from: store, in: glucoseUnit, since: since)
         async let e = fetchDailyEnergy(since: since)
         async let m = fetchWeights(since: since)
+
+        // With nothing on screen yet, ask for the last few hours on their own
+        // and show them as soon as they are back; the long queries above are
+        // already running behind this one.
+        if glucose.isEmpty,
+           let recent = await Self.fetchGlucose(from: store, in: glucoseUnit, since: recentStart) {
+            recentGlucose = recent
+        }
+
         let (fetchedWorkouts, fetchedGlucose, fetchedEnergy, fetchedWeights) = await (w, g, e, m)
         if let fetchedWorkouts { workouts = fetchedWorkouts }
-        if let fetchedGlucose { glucose = fetchedGlucose }
+        if let fetchedGlucose {
+            glucose = fetchedGlucose
+            // Oldest first, so the recent ones are a suffix.
+            let first = fetchedGlucose.firstIndex { $0.date >= recentStart } ?? fetchedGlucose.endIndex
+            recentGlucose = Array(fetchedGlucose[first...])
+        }
         if let fetchedEnergy { dailyEnergy = fetchedEnergy }
         if let fetchedWeights { weights = fetchedWeights }
+        revision += 1
     }
 
     /// - Parameter limit: the newest this many; nil for every one, which only
@@ -193,9 +226,14 @@ final class HealthStore: ObservableObject {
         }
     }
 
-    private func fetchGlucose(since: Date) async -> [GlucoseSample]? {
+    /// Static and nonisolated so that turning tens of thousands of Health
+    /// samples into values happens off the main actor, which this class is
+    /// otherwise bound to.
+    nonisolated private static func fetchGlucose(from store: HKHealthStore,
+                                                 in unit: HKUnit,
+                                                 since: Date) async -> [GlucoseSample]? {
         let predicate = HKSamplePredicate.quantitySample(
-            type: glucoseType,
+            type: HKQuantityType(.bloodGlucose),
             predicate: HKQuery.predicateForSamples(withStart: since, end: nil, options: .strictStartDate)
         )
         let descriptor = HKSampleQueryDescriptor(
@@ -207,7 +245,6 @@ final class HealthStore: ObservableObject {
             limit: 40000
         )
         guard let samples = try? await descriptor.result(for: store) else { return nil }
-        let unit = glucoseUnit
         return samples.map {
             GlucoseSample(id: $0.uuid,
                           date: $0.startDate,
@@ -385,8 +422,10 @@ final class HealthStore: ObservableObject {
             .doubleValue(for: weightUnit)
     }
 
-    /// Most recent reading, if any.
-    var latestGlucose: GlucoseSample? { glucose.last }
+    /// Most recent reading, if any. From the recent hours when there are any,
+    /// which is also what is there first on a cold start; otherwise the newest
+    /// of the long window, however old.
+    var latestGlucose: GlucoseSample? { recentGlucose.last ?? glucose.last }
 
     /// Health's unit as the app's own type, for readings logged by hand.
     var glucoseUnitPreference: GlucoseUnit { GlucoseUnit(label: glucoseUnitLabel) }

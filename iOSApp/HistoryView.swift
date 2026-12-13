@@ -40,16 +40,49 @@ struct HistoryView: View {
     /// decision anyone made about this list.
     private static let listedWorkoutWindow: TimeInterval = 28 * 24 * 3600
 
-    /// Finger-prick readings, drawn as dots on the glucose card so a meter
-    /// check sits on the same chart as the sensor it was checking.
-    private var fingerReadings: [LogEntry] {
-        entries.filter { $0.kind == .glucose }
+    // MARK: - The log, read once
+
+    /// One logged entry as plain values.
+    ///
+    /// The entries are SwiftData objects: every property read goes through
+    /// the model, they cannot leave the main actor, and two of them cannot be
+    /// compared to see whether anything changed. This can do all three, so
+    /// it is what the caches below are keyed on and what the arithmetic runs
+    /// over.
+    private struct Logged: Hashable, Sendable {
+        let id: UUID
+        let date: Date
+        let kind: EntryKind
+        let amount: Double
     }
 
-    /// Every reading marked inside or outside by hand, with where it was —
-    /// what teaches the app which places are indoors.
-    private var marks: [Temperature.Mark] {
-        entries.compactMap(\.mark)
+    /// What one pass over the log yields, newest first like the query.
+    private struct LogSnapshot {
+        var log: [Logged] = []
+        /// Finger-prick readings, drawn as dots on the glucose card so a meter
+        /// check sits on the same chart as the sensor it was checking.
+        var readings: [LogEntry] = []
+        /// Every reading marked inside or outside by hand, with where it was —
+        /// what teaches the app which places are indoors.
+        var marks: [Temperature.Mark] = []
+    }
+
+    /// Called once at the top of `body`, and everything below reads from the
+    /// result. As properties computed on demand, each of these was a scan of
+    /// the whole log wherever it was mentioned — and the marks were mentioned
+    /// in every row.
+    private func takeSnapshot() -> LogSnapshot {
+        var snapshot = LogSnapshot()
+        snapshot.log.reserveCapacity(entries.count)
+        for entry in entries {
+            let kind = entry.kind
+            snapshot.log.append(Logged(id: entry.id, date: entry.timestamp, kind: kind, amount: entry.amount))
+            if kind == .glucose {
+                snapshot.readings.append(entry)
+                if let mark = entry.mark { snapshot.marks.append(mark) }
+            }
+        }
+        return snapshot
     }
 
     /// Rapid-acting boluses relevant to the chart at `date`. Basal is excluded —
@@ -58,65 +91,92 @@ struct HistoryView: View {
     /// The window is twice the duration of insulin action because the chart can
     /// be scrolled back four hours: a dose given six hours ago contributes
     /// nothing now, but was at its peak on the part of the curve you scroll to.
-    private func chartDoses(at date: Date) -> [InsulinMath.Dose] {
+    private func chartDoses(_ log: [Logged], at date: Date) -> [InsulinMath.Dose] {
         let cutoff = date.addingTimeInterval(-2 * InsulinMath.duration)
-        return entries
-            .filter { $0.kind == .insulin && $0.timestamp > cutoff && $0.timestamp <= date }
-            .map { InsulinMath.Dose(units: $0.amount, date: $0.timestamp) }
+        return log
+            .filter { $0.kind == .insulin && $0.date > cutoff && $0.date <= date }
+            .map { InsulinMath.Dose(units: $0.amount, date: $0.date) }
     }
 
-    /// Glucose and insulin averaged over 3, 7, 30 and 90 days.
+    // MARK: - Derived from three months of data
+
+    /// The averages card and the trends charts' rows.
     ///
-    /// Only injections feed this — a reading says nothing about how much
-    /// insulin a day took. Unlike the other readouts it does not depend on
-    /// `now`: every window ends at the newest glucose reading instead, so the
-    /// minute ticker does not recompute it.
-    private var insulinStats: InsulinStats.Summary {
-        let doses: [InsulinStats.Dose] = entries.compactMap { entry in
-            switch entry.kind {
-            case .insulin:
-                return InsulinStats.Dose(date: entry.timestamp, units: entry.amount, isBasal: false)
-            case .basal:
-                return InsulinStats.Dose(date: entry.timestamp, units: entry.amount, isBasal: true)
-            case .glucose: return nil
-            }
-        }
+    /// Both run over every CGM reading in the window — tens of thousands — so
+    /// they are built off the main thread, once each time the log or Health's
+    /// data changes, and kept here. As computed properties they were rebuilt
+    /// on every redraw: the minute tick, a tap on a row, a sheet closing.
+    private struct Derived: Sendable {
+        /// Glucose and insulin averaged over 3, 7, 30 and 90 days. Only
+        /// injections feed the insulin side — a reading says nothing about
+        /// how much insulin a day took.
+        var stats = InsulinStats.Summary(anchor: nil, windows: [])
+        /// One row per calendar day, over the same three months Health is
+        /// queried for.
+        var days: [DailySeries.Day] = []
 
-        return InsulinStats.summarise(
-            glucose: health.glucose.map { .init(date: $0.date, value: $0.value) },
-            doses: doses
-        )
+        static func build(log: [Logged],
+                          glucose: [HealthStore.GlucoseSample],
+                          energy: [HealthStore.DailyEnergy],
+                          workouts: [HealthStore.Workout],
+                          weights: [HealthStore.WeightSample]) -> Derived {
+            var derived = Derived()
+
+            let doses: [InsulinStats.Dose] = log.compactMap { entry in
+                switch entry.kind {
+                case .insulin:
+                    return InsulinStats.Dose(date: entry.date, units: entry.amount, isBasal: false)
+                case .basal:
+                    return InsulinStats.Dose(date: entry.date, units: entry.amount, isBasal: true)
+                case .glucose:
+                    return nil
+                }
+            }
+
+            derived.stats = InsulinStats.summarise(
+                glucose: glucose.map { InsulinStats.GlucosePoint(date: $0.date, value: $0.value) },
+                doses: doses
+            )
+
+            guard let anchor = glucose.last?.date else { return derived }
+            derived.days = DailySeries.build(
+                dayCount: Int(InsulinStats.longestWindow / (24 * 3600)),
+                endingAt: anchor,
+                glucose: glucose.map { DailySeries.GlucosePoint(date: $0.date, value: $0.value) },
+                doses: doses.map { DailySeries.Dose(date: $0.date, units: $0.units, isBasal: $0.isBasal) },
+                energy: energy.map { DailySeries.Energy(day: $0.day, kilocalories: $0.kilocalories) },
+                workouts: workouts.compactMap { workout in
+                    workout.kilocalories.map {
+                        DailySeries.WorkoutEnergy(date: workout.start, kilocalories: $0)
+                    }
+                },
+                weights: weights.map { DailySeries.Weight(date: $0.date, value: $0.value) }
+            )
+            return derived
+        }
     }
 
-    /// One row per calendar day for the trends charts, over the same three
-    /// months Health is queried for.
-    private var dailySeries: [DailySeries.Day] {
-        guard let anchor = health.latestGlucose?.date else { return [] }
+    @State private var derived = Derived()
 
-        let doses: [DailySeries.Dose] = entries.compactMap { entry in
-            switch entry.kind {
-            case .insulin:
-                return DailySeries.Dose(date: entry.timestamp, units: entry.amount, isBasal: false)
-            case .basal:
-                return DailySeries.Dose(date: entry.timestamp, units: entry.amount, isBasal: true)
-            case .glucose:
-                return nil
-            }
-        }
+    /// What `derived` was built from. When this changes it is built again.
+    private struct DerivedKey: Equatable, Sendable {
+        let revision: Int
+        let log: [Logged]
+    }
 
-        return DailySeries.build(
-            dayCount: Int(InsulinStats.longestWindow / (24 * 3600)),
-            endingAt: anchor,
-            glucose: health.glucose.map { .init(date: $0.date, value: $0.value) },
-            doses: doses,
-            energy: health.dailyEnergy.map { .init(day: $0.day, kilocalories: $0.kilocalories) },
-            workouts: health.workouts.compactMap { workout in
-                workout.kilocalories.map {
-                    DailySeries.WorkoutEnergy(date: workout.start, kilocalories: $0)
-                }
-            },
-            weights: health.weights.map { .init(date: $0.date, value: $0.value) }
-        )
+    @MainActor
+    private func rebuildDerived(log: [Logged]) async {
+        let glucose = health.glucose
+        let energy = health.dailyEnergy
+        let workouts = health.workouts
+        let weights = health.weights
+        let built = await Task.detached(priority: .userInitiated) {
+            Derived.build(log: log, glucose: glucose, energy: energy, workouts: workouts, weights: weights)
+        }.value
+        // Cancelled means the inputs moved on while this was being built, and
+        // a newer build is already running.
+        if Task.isCancelled { return }
+        derived = built
     }
 
     /// Whether anything is still working — decides if the chart is shown at all.
@@ -125,11 +185,17 @@ struct HistoryView: View {
     }
 
     var body: some View {
+        // One pass over the log and one over the workouts, here, rather than
+        // one of each for every row that asks.
+        let logged = takeSnapshot()
+        let log = logged.log
+        let outings = health.outings
         NavigationStack {
             Group {
                 // Health data alone is enough to have something worth showing,
                 // so this cannot key off logged entries only.
-                if entries.isEmpty && health.workouts.isEmpty && health.glucose.isEmpty {
+                if entries.isEmpty && health.workouts.isEmpty
+                    && health.glucose.isEmpty && health.recentGlucose.isEmpty {
                     ContentUnavailableView(
                         "No entries yet",
                         systemImage: "list.bullet.rectangle",
@@ -143,7 +209,7 @@ struct HistoryView: View {
                         // own once the last dose runs out.
                         // Built once and reused: the visibility check and the
                         // chart need the same list, and this runs on every tick.
-                        let doses = chartDoses(at: now)
+                        let doses = chartDoses(log, at: now)
                         if hasActiveInsulin(doses, at: now) {
                             Section("Insulin activity") {
                                 InsulinForecastChart(doses: doses,
@@ -156,17 +222,17 @@ struct HistoryView: View {
                             Section("Glucose") {
                                 GlucoseCard(health: health,
                                             latest: latest,
-                                            readings: fingerReadings,
+                                            readings: logged.readings,
                                             now: now)
                             }
                         }
 
                         Section("Averages") {
-                            InsulinStatsCard(summary: insulinStats,
+                            InsulinStatsCard(summary: derived.stats,
                                              glucoseUnit: health.glucoseUnitLabel)
                         }
 
-                        ForEach(groupedByDay, id: \.day) { group in
+                        ForEach(dayGroups(log), id: \.day) { group in
                             Section(header: Text(group.title)) {
                                 ForEach(group.items) { item in
                                     switch item {
@@ -176,8 +242,8 @@ struct HistoryView: View {
                                         } label: {
                                             EntryRow(entry: entry,
                                                      unit: health.glucoseUnitPreference,
-                                                     outings: health.outings,
-                                                     marks: marks)
+                                                     outings: outings,
+                                                     marks: logged.marks)
                                         }
                                         .buttonStyle(.plain)
                                         .swipeActions(edge: .trailing) {
@@ -230,7 +296,7 @@ struct HistoryView: View {
             .navigationDestination(for: Destination.self) { destination in
                 switch destination {
                 case .trends:
-                    TrendsView(days: dailySeries,
+                    TrendsView(days: derived.days,
                                glucoseUnit: health.glucoseUnitLabel,
                                weightUnit: health.weightUnitLabel,
                                weightPadding: health.weightAxisPadding)
@@ -241,10 +307,10 @@ struct HistoryView: View {
                 }
             }
             .sheet(item: $editingEntry) { entry in
-                EntryEditView(entry: entry, unit: health.glucoseUnitPreference, outings: health.outings, marks: marks)
+                EntryEditView(entry: entry, unit: health.glucoseUnitPreference, outings: outings, marks: logged.marks)
             }
             .sheet(isPresented: $addingNew) {
-                EntryEditView(entry: nil, unit: health.glucoseUnitPreference, outings: health.outings, marks: marks)
+                EntryEditView(entry: nil, unit: health.glucoseUnitPreference, outings: outings, marks: logged.marks)
             }
             .onReceive(ticker) { instant in
                 now = instant
@@ -252,6 +318,9 @@ struct HistoryView: View {
                     await health.refresh(since: healthWindow)
                     await WeatherBackfill.run(in: context)
                 }
+            }
+            .task(id: DerivedKey(revision: health.revision, log: log)) {
+                await rebuildDerived(log: log)
             }
             .task {
                 await health.requestAccess()
@@ -315,18 +384,59 @@ struct HistoryView: View {
         let items: [HistoryItem]
     }
 
-    private var groupedByDay: [DayGroup] {
+    /// The last grouping and what it was made from.
+    ///
+    /// A class held in `@State`, not state itself: it is filled in while
+    /// `body` runs, which a state value may not be, and nothing needs to
+    /// redraw because it changed.
+    private final class GroupCache {
+        var key: GroupKey?
+        var groups: [DayGroup] = []
+    }
+
+    private struct GroupKey: Equatable {
+        let log: [Logged]
+        let workouts: [HealthStore.Workout]
+        /// The titles say "Today" and "Yesterday", so midnight changes them.
+        let today: Date
+    }
+
+    @State private var groupCache = GroupCache()
+
+    /// The history's sections, regrouped only when the log, the workouts or
+    /// the date has changed since the last pass.
+    ///
+    /// - Parameter log: this pass's snapshot — the same entries in the same
+    ///   order as `entries`.
+    private func dayGroups(_ log: [Logged]) -> [DayGroup] {
         let cal = Calendar.current
-        let listedWorkouts = health.workouts.filter {
-            $0.start > now.addingTimeInterval(-Self.listedWorkoutWindow)
+        let today = cal.startOfDay(for: now)
+        let key = GroupKey(log: log, workouts: health.workouts, today: today)
+        if groupCache.key == key { return groupCache.groups }
+
+        // Dated from the snapshot, so sorting does not go back through the
+        // model for every comparison. Workouts are counted back from the
+        // start of today rather than from the minute, so the list does not
+        // depend on the clock within a day.
+        let cutoff = today.addingTimeInterval(-Self.listedWorkoutWindow)
+        var dated: [(date: Date, item: HistoryItem)] = []
+        dated.reserveCapacity(log.count)
+        for (entry, logged) in zip(entries, log) {
+            dated.append((date: logged.date, item: .entry(entry)))
         }
-        let items = entries.map(HistoryItem.entry) + listedWorkouts.map(HistoryItem.workout)
-        let grouped = Dictionary(grouping: items) { cal.startOfDay(for: $0.date) }
-        return grouped.keys.sorted(by: >).map { day in
+        for workout in health.workouts where workout.start > cutoff {
+            dated.append((date: workout.start, item: .workout(workout)))
+        }
+
+        let grouped = Dictionary(grouping: dated) { cal.startOfDay(for: $0.date) }
+        let groups = grouped.keys.sorted(by: >).map { day in
             DayGroup(day: day,
                      title: Self.dayFormatter.string(from: day),
-                     items: grouped[day]!.sorted { $0.date > $1.date })
+                     items: (grouped[day] ?? []).sorted { $0.date > $1.date }.map { $0.item })
         }
+        groupCache.key = key
+        groupCache.groups = groups
+        return groups
     }
 
     private static let dayFormatter: DateFormatter = {
